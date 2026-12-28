@@ -1,52 +1,45 @@
-"""
-SQS event publisher for click analytics.
+"""Publish minimal SQS events for click analytics."""
 
-Set SQS_QUEUE_URL to enable. Without it, events are logged but not published.
-"""
-
-import os
+from datetime import datetime, timezone
+from functools import lru_cache
 import json
-import time
 import logging
+import os
+from uuid import uuid4
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 
 logger = logging.getLogger(__name__)
 
-_sqs_client = None
 
-
+@lru_cache(maxsize=1)
 def _get_sqs():
-    global _sqs_client
-    if _sqs_client is not None:
-        return _sqs_client
+    """Reuse one SQS client and bound retries on the redirect path."""
+    return boto3.session.Session().client(
+        "sqs",
+        endpoint_url=os.getenv("SQS_ENDPOINT_URL") or None,
+        config=Config(
+            connect_timeout=1,
+            read_timeout=1,
+            retries={"mode": "standard", "total_max_attempts": 2},
+        ),
+    )
 
-    queue_url = os.environ.get("SQS_QUEUE_URL")
+
+def publish_click_event(short_code: str):
+    """Publish minimal analytics data while allowing redirects during an outage."""
+    queue_url = os.getenv("SQS_QUEUE_URL")
     if not queue_url:
-        return None
-
-    import boto3
-    _sqs_client = boto3.client("sqs")
-    return _sqs_client
-
-
-def publish_click_event(short_code: str, ip: str, user_agent: str, referer: str):
+        return
+    # The SDK retries this payload with the same ID so the worker can deduplicate it.
     event = {
+        "event_id": str(uuid4()),
         "short_code": short_code,
-        "ip": ip,
-        "user_agent": user_agent,
-        "referer": referer,
-        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
-
-    sqs = _get_sqs()
-    queue_url = os.environ.get("SQS_QUEUE_URL")
-
-    if sqs and queue_url:
-        try:
-            sqs.send_message(
-                QueueUrl=queue_url,
-                MessageBody=json.dumps(event),
-            )
-        except Exception as e:
-            logger.warning(f"Failed to publish click event: {e}")
-    else:
-        logger.info(f"Click event (no SQS): {json.dumps(event)}")
+    try:
+        _get_sqs().send_message(QueueUrl=queue_url, MessageBody=json.dumps(event))
+    except (BotoCoreError, ClientError, ValueError):
+        logger.warning("Click event publication failed")

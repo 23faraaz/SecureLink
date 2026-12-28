@@ -1,50 +1,199 @@
+# Shared settings for containers that reach PostgreSQL over the Compose network.
+x-postgres-client: &postgres-client
+  PGHOST: postgres
+  PGDATABASE: shortener
+
+# The services combine these local connection options with their own PGUSER and PGPASSWORD.
+x-runtime-database: &runtime-database
+  <<: *postgres-client
+  DATABASE_URL: "sslmode=disable connect_timeout=2"
+
+# The publisher, worker, and queue setup job use the same LocalStack queue and test credentials.
+x-local-sqs: &local-sqs
+  AWS_REGION: eu-west-2
+  AWS_DEFAULT_REGION: eu-west-2
+  AWS_ACCESS_KEY_ID: test
+  AWS_SECRET_ACCESS_KEY: test
+  SQS_ENDPOINT_URL: http://localstack:4566
+  SQS_QUEUE_URL: http://localstack:4566/queue/eu-west-2/000000000000/click-events
+
+# App images contain their source or binary. The read-only root gets writable scratch space on tmpfs.
+x-stateless-runtime: &stateless-runtime
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+
 services:
+  # PostgreSQL owns persistent URL mappings, clicks, and analytics.
   postgres:
     image: postgres:16
     environment:
       POSTGRES_DB: shortener
-      POSTGRES_USER: app
-      POSTGRES_PASSWORD: localdev
+      POSTGRES_USER: ${POSTGRES_USER:-app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     ports:
-      - "5432:5432"
+      # Local tools connect through the host loopback interface.
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # Double dollar signs defer variable expansion to the container.
+      test: ["CMD-SHELL", 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 2s
+      timeout: 3s
+      retries: 15
 
+  # Apply migrations and provision runtime roles in a one-shot job after PostgreSQL is ready.
+  migrate:
+    image: postgres:16
+    user: postgres
+    # Mask the image's default data volume for this PostgreSQL client job.
+    tmpfs:
+      - /var/lib/postgresql/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *postgres-client
+      PGUSER: ${POSTGRES_USER:-app}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      SECURELINK_API_DB_PASSWORD: ${SECURELINK_API_DB_PASSWORD:?Set SECURELINK_API_DB_PASSWORD in .env}
+      SECURELINK_WORKER_DB_PASSWORD: ${SECURELINK_WORKER_DB_PASSWORD:?Set SECURELINK_WORKER_DB_PASSWORD in .env}
+      SECURELINK_DASHBOARD_DB_PASSWORD: ${SECURELINK_DASHBOARD_DB_PASSWORD:?Set SECURELINK_DASHBOARD_DB_PASSWORD in .env}
+    volumes:
+      # Bind only the SQL needed by this job. A missing source should fail instead of creating a directory.
+      - type: bind
+        source: ./db/migrations
+        target: /migrations
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./db/compose-roles.sql
+        target: /bootstrap/roles.sql
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./db/grants.sql
+        target: /bootstrap/grants.sql
+        read_only: true
+        bind:
+          create_host_path: false
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        for migration in /migrations/*.sql; do
+          psql -X -v ON_ERROR_STOP=1 -f "$$migration"
+        done
+        psql -X -f /bootstrap/roles.sql
+        psql -X -v api_role=securelink_api -v worker_role=securelink_worker -v dashboard_role=securelink_dashboard -f /bootstrap/grants.sql
+
+  # Redis caches destinations. Snapshots and append-only persistence are disabled.
   redis:
     image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
+    tmpfs:
+      - /data:rw,noexec,nosuid,nodev,size=16m,mode=1777
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
 
-  api:
-    build: ./app
-    ports:
-      - "8080:8080"
+  # Emulate SQS locally and give queue URLs a hostname reachable by the app containers.
+  localstack:
+    image: localstack/localstack:4.3.0
     environment:
-      DATABASE_URL: postgresql://app:localdev@postgres:5432/shortener
-      REDIS_URL: redis://redis:6379
-      SQS_QUEUE_URL: ""
-      PORT: "8080"
-    depends_on:
-      - postgres
-      - redis
+      SERVICES: sqs
+      PERSISTENCE: "0"
+      SQS_ENDPOINT_STRATEGY: path
+      LOCALSTACK_HOST: localstack:4566
+    tmpfs:
+      # Emulator state is temporary and the queue is provisioned again at startup.
+      - /var/lib/localstack:rw,nosuid,nodev,size=128m
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:4566/_localstack/health', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
 
+  # Retry queue creation while LocalStack starts. Publishers and consumers wait for this job to succeed.
+  queue-init:
+    image: localstack/localstack:4.3.0
+    tmpfs:
+      - /var/lib/localstack
+    depends_on:
+      localstack:
+        condition: service_healthy
+    environment: *local-sqs
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        for attempt in $$(seq 1 30); do
+          if AWS_MAX_ATTEMPTS=1 aws --endpoint-url "$$SQS_ENDPOINT_URL" --cli-connect-timeout 1 --cli-read-timeout 2 sqs create-queue --queue-name click-events; then
+            exit 0
+          fi
+          sleep 1
+        done
+        exit 1
+
+  # The API uses its own PostgreSQL login, Redis for lookups, and SQS for click events.
+  api:
+    <<: *stateless-runtime
+    build: ./app
+    # The Redis hostname can disappear during a Compose outage. Bound DNS waits as well as socket waits.
+    dns_opt: ["timeout:1", "attempts:1"]
+    ports:
+      - "127.0.0.1:${API_HOST_PORT:-8080}:8080"
+    environment:
+      <<: [*runtime-database, *local-sqs]
+      PGUSER: securelink_api
+      PGPASSWORD: ${SECURELINK_API_DB_PASSWORD:?Set SECURELINK_API_DB_PASSWORD in .env}
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      queue-init:
+        condition: service_completed_successfully
+      redis:
+        # PostgreSQL fallback allows the API to start before Redis is healthy.
+        condition: service_started
+
+  # The worker consumes SQS messages and keeps its diagnostic heartbeat on tmpfs.
   worker:
+    <<: *stateless-runtime
     build: ./services/worker
     environment:
-      DATABASE_URL: postgres://app:localdev@postgres:5432/shortener?sslmode=disable
-      SQS_QUEUE_URL: http://localstack:4566/000000000000/click-events
+      <<: [*runtime-database, *local-sqs]
+      PGUSER: securelink_worker
+      PGPASSWORD: ${SECURELINK_WORKER_DB_PASSWORD:?Set SECURELINK_WORKER_DB_PASSWORD in .env}
+      WORKER_HEARTBEAT_PATH: /tmp/securelink-heartbeat
     depends_on:
-      - postgres
+      migrate:
+        condition: service_completed_successfully
+      queue-init:
+        condition: service_completed_successfully
 
+  # The dashboard waits for schema setup and reads analytics through its own PostgreSQL login.
   dashboard:
+    <<: *stateless-runtime
     build: ./services/dashboard
     ports:
-      - "8081:8081"
+      - "127.0.0.1:${DASHBOARD_HOST_PORT:-8081}:8081"
     environment:
-      DATABASE_URL: postgres://app:localdev@postgres:5432/shortener?sslmode=disable
-      PORT: "8081"
+      <<: *runtime-database
+      PGUSER: securelink_dashboard
+      PGPASSWORD: ${SECURELINK_DASHBOARD_DB_PASSWORD:?Set SECURELINK_DASHBOARD_DB_PASSWORD in .env}
     depends_on:
-      - postgres
+      migrate:
+        condition: service_completed_successfully
 
 volumes:
+  # Normal Compose stop and down commands preserve this project-scoped volume.
   pgdata:

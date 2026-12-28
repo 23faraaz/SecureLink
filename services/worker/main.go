@@ -1,193 +1,151 @@
+// The worker consumes click events from SQS and writes analytics to PostgreSQL.
 package main
 
 import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	_ "github.com/lib/pq"
 )
 
-var db *sql.DB
-
-type ClickEvent struct {
-	ShortCode string `json:"short_code"`
-	IP        string `json:"ip"`
-	UserAgent string `json:"user_agent"`
-	Referer   string `json:"referer"`
-	Timestamp string `json:"timestamp"`
-}
+const (
+	pollTimeout = 25 * time.Second
+	maxPollAge  = 90 * time.Second
+)
 
 func main() {
-	dbURL := os.Getenv("DATABASE_URL")
-	if dbURL == "" {
-		log.Fatal("DATABASE_URL is required")
+	// A stop signal cancels long polling and any in-flight database work.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(ctx context.Context) error {
+	dbURL, queueURL := os.Getenv("DATABASE_URL"), os.Getenv("SQS_QUEUE_URL")
+	if dbURL == "" || queueURL == "" {
+		return errors.New("DATABASE_URL and SQS_QUEUE_URL are required")
 	}
 
-	var err error
-	db, err = sql.Open("postgres", dbURL)
+	db, err := sql.Open("postgres", dbURL)
 	if err != nil {
-		log.Fatalf("Failed to connect to database: %v", err)
+		return errors.New("invalid database configuration")
 	}
 	defer db.Close()
-
 	db.SetMaxOpenConns(10)
 	db.SetMaxIdleConns(3)
 	db.SetConnMaxLifetime(5 * time.Minute)
-	waitForDB()
-	migrate()
 
-	sqsQueue := os.Getenv("SQS_QUEUE_URL")
-	if sqsQueue == "" {
-		log.Fatal("SQS_QUEUE_URL is required")
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	// Health check endpoint
-	go func() {
-		mux := http.NewServeMux()
-		mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-			status := "ok"
-			if err := db.Ping(); err != nil {
-				status = "unhealthy"
-				w.WriteHeader(http.StatusServiceUnavailable)
-			}
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]string{"status": status, "service": "worker"})
+	configCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	cfg, err := config.LoadDefaultConfig(configCtx, config.WithRetryer(func() aws.Retryer {
+		return retry.NewStandard(func(options *retry.StandardOptions) {
+			options.MaxAttempts = 2
+			options.MaxBackoff = time.Second
 		})
-		port := getEnv("HEALTH_PORT", "8090")
-		log.Printf("Worker health check on :%s", port)
-		http.ListenAndServe(":"+port, mux)
-	}()
-
-	// Graceful shutdown
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigChan
-		log.Println("Shutting down worker...")
-		cancel()
-	}()
-
-	log.Println("Analytics worker started, polling SQS...")
-	pollSQS(ctx, sqsQueue)
-}
-
-func migrate() {
-	migrations := []string{
-		`CREATE TABLE IF NOT EXISTS click_events (
-			id SERIAL PRIMARY KEY,
-			short_code VARCHAR(16) NOT NULL,
-			ip_address VARCHAR(45),
-			user_agent TEXT,
-			referer TEXT,
-			clicked_at TIMESTAMP NOT NULL,
-			processed_at TIMESTAMP DEFAULT NOW()
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_click_events_short_code ON click_events(short_code)`,
-		`CREATE INDEX IF NOT EXISTS idx_click_events_clicked_at ON click_events(clicked_at)`,
-		`CREATE TABLE IF NOT EXISTS click_stats_hourly (
-			short_code VARCHAR(16) NOT NULL,
-			hour TIMESTAMP NOT NULL,
-			clicks INTEGER DEFAULT 0,
-			unique_ips INTEGER DEFAULT 0,
-			PRIMARY KEY (short_code, hour)
-		)`,
+	}))
+	cancel()
+	if err != nil {
+		return errors.New("unable to load queue configuration")
 	}
-	for _, m := range migrations {
-		if _, err := db.Exec(m); err != nil {
-			log.Fatalf("Migration failed: %v", err)
+	client := sqs.NewFromConfig(cfg, func(options *sqs.Options) {
+		if endpoint := os.Getenv("SQS_ENDPOINT_URL"); endpoint != "" {
+			options.BaseEndpoint = aws.String(endpoint)
 		}
-	}
-	log.Println("Worker migrations complete")
-}
+	})
 
-func pollSQS(ctx context.Context, queueURL string) {
-	for {
-		select {
-		case <-ctx.Done():
-			log.Println("Worker stopped")
+	// A recent successful poll indicates that the queue is reachable, even when empty.
+	var lastPoll atomic.Int64
+	isPolling := func() bool {
+		lastSuccess := lastPoll.Load()
+		return lastSuccess != 0 && time.Since(time.Unix(0, lastSuccess)) <= maxPollAge
+	}
+	heartbeatPath := os.Getenv("WORKER_HEARTBEAT_PATH")
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeHealth(w, http.StatusOK, "ok")
+	})
+	// The container probe detects stalled polling without querying PostgreSQL.
+	mux.HandleFunc("/pollz", func(w http.ResponseWriter, _ *http.Request) {
+		if !isPolling() {
+			writeHealth(w, http.StatusServiceUnavailable, "unhealthy")
 			return
-		default:
-			messages := receiveSQSMessages(queueURL)
-			for _, msg := range messages {
-				if err := processClickEvent(msg); err != nil {
-					log.Printf("Failed to process event: %v", err)
-					continue
-				}
-				// Delete message from queue after successful processing
-				log.Printf("Processed click event: %s", msg)
-			}
-			if len(messages) == 0 {
-				time.Sleep(5 * time.Second)
+		}
+		writeHealth(w, http.StatusOK, "ok")
+	})
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if !isPolling() {
+			writeHealth(w, http.StatusServiceUnavailable, "unready")
+			return
+		}
+		probeCtx, cancel := context.WithTimeout(r.Context(), time.Second)
+		defer cancel()
+		var available int
+		if err := db.QueryRowContext(probeCtx, "SELECT 1").Scan(&available); err != nil {
+			writeHealth(w, http.StatusServiceUnavailable, "unready")
+			return
+		}
+		writeHealth(w, http.StatusOK, "ready")
+	})
+
+	port := os.Getenv("HEALTH_PORT")
+	if port == "" {
+		port = "8090"
+	}
+	server := &http.Server{
+		Addr: ":" + port, Handler: mux,
+		ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 5 * time.Second,
+	}
+	ctx, stopPolling := context.WithCancel(ctx)
+	defer stopPolling()
+	// Run the health listener alongside polling and stop both if the listener fails.
+	serverError := make(chan error, 1)
+	go func() {
+		err := server.ListenAndServe()
+		serverError <- err
+		stopPolling()
+	}()
+
+	pollQueue(ctx, client, queueURL, func(ctx context.Context, event clickEvent) error {
+		return processClickEvent(ctx, db, event)
+	}, func() {
+		now := time.Now()
+		lastPoll.Store(now.UnixNano())
+		// The optional file mirrors poll activity for local diagnostics.
+		if heartbeatPath != "" {
+			if err := os.WriteFile(heartbeatPath, []byte(now.UTC().Format(time.RFC3339Nano)+"\n"), 0600); err != nil {
+				log.Print("Worker heartbeat file unavailable")
 			}
 		}
-	}
-}
+	})
 
-func receiveSQSMessages(queueURL string) []string {
-	// Students implement with AWS SDK SQS ReceiveMessage
-	// Use long polling: WaitTimeSeconds = 20
-	// MaxNumberOfMessages = 10
+	// Use a fresh context to give HTTP requests time to finish after polling stops.
+	shutdownCtx, stopServer := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stopServer()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		return errors.New("worker health server shutdown timed out")
+	}
+	if err := <-serverError; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return errors.New("worker health server failed")
+	}
 	return nil
 }
 
-func processClickEvent(raw string) error {
-	var event ClickEvent
-	if err := json.Unmarshal([]byte(raw), &event); err != nil {
-		return err
-	}
-
-	clickedAt, err := time.Parse(time.RFC3339, event.Timestamp)
-	if err != nil {
-		clickedAt = time.Now().UTC()
-	}
-
-	// Insert raw click event
-	_, err = db.Exec(
-		`INSERT INTO click_events (short_code, ip_address, user_agent, referer, clicked_at)
-		 VALUES ($1, $2, $3, $4, $5)`,
-		event.ShortCode, event.IP, event.UserAgent, event.Referer, clickedAt,
-	)
-	if err != nil {
-		return err
-	}
-
-	// Update hourly aggregation
-	hour := clickedAt.Truncate(time.Hour)
-	_, err = db.Exec(
-		`INSERT INTO click_stats_hourly (short_code, hour, clicks, unique_ips)
-		 VALUES ($1, $2, 1, 1)
-		 ON CONFLICT (short_code, hour)
-		 DO UPDATE SET clicks = click_stats_hourly.clicks + 1`,
-		event.ShortCode, hour,
-	)
-
-	return err
-}
-
-func getEnv(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return fallback
-}
-
-func waitForDB() {
-	for i := 0; i < 30; i++ {
-		if err := db.Ping(); err == nil {
-			return
-		}
-		log.Printf("Waiting for database... (%d/30)", i+1)
-		time.Sleep(time.Second)
-	}
-	log.Fatal("Database not ready after 30s")
+func writeHealth(w http.ResponseWriter, statusCode int, status string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusCode)
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": status, "service": "worker"})
 }
