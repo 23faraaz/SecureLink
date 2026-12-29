@@ -321,6 +321,15 @@ The scripts accept Compose options such as `-p NAME --env-file PATH`.
 See [Phase 2 container verification](docs/phase-2-verification.md) for the
 recorded image sizes, smoke tests, outage behavior, and scan results.
 
+## Terraform infrastructure
+
+- [S3 and KMS state bootstrap](terraform/bootstrap/README.md)
+- [Reusable ECR module](terraform/modules/ecr/README.md)
+- [ECR registry and verification record](terraform/registry/README.md)
+
+ECR image publishing and scan verification, GitHub OIDC, ECS deployment, and
+CI/CD remain pending.
+
 ---
 
 ## Grading
