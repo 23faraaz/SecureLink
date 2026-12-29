@@ -2,10 +2,33 @@
 .env
 .env.*
 !.env.example
+.aws/
+.ssh/
+credentials
+credentials.json
+*.key
+*.pem
+*.p12
+*.pfx
 
 __pycache__/
 .venv/
 *.pyc
 *.out
-.plan
-terraform.tfstate*
+*.plan
+
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+*.tfbackend
+*.tfplan
+*.tfplan.*
+crash.log
+crash.*.log
+**/backend.hcl
+
+# Keep original screenshots private. Commit only reviewed redacted copies.
+/terraform/**/evidence/.private/
+/terraform/**/evidence/image(*
